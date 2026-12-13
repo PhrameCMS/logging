@@ -15,6 +15,7 @@ use PhrameCms\Logging\Config\LoggingRuntimeSettings;
 use PhrameCms\Logging\Formatter\CanonicalJsonLineFormatter;
 use PhrameCms\Logging\Schema\LoggingSchemaInstaller;
 use Psr\Clock\ClockInterface;
+use stdClass;
 use Throwable;
 
 final class DatabaseLogHandler extends AbstractProcessingHandler
@@ -25,7 +26,6 @@ final class DatabaseLogHandler extends AbstractProcessingHandler
 
     private bool $writing = false;
     private bool $tripped = false;
-    private int $writeCount = 0;
 
     public function __construct(
         private readonly ConnectionInterface $connection,
@@ -106,12 +106,12 @@ final class DatabaseLogHandler extends AbstractProcessingHandler
                 $extra['_truncated'] = true;
             }
 
-            $contextJson = json_encode($record->context, self::JSON_FLAGS);
+            $contextJson = json_encode($record->context === [] ? new stdClass() : $record->context, self::JSON_FLAGS);
             if (!is_string($contextJson)) {
                 $contextJson = '{}';
             }
 
-            $extraJson = json_encode($extra, self::JSON_FLAGS);
+            $extraJson = json_encode($extra === [] ? new stdClass() : $extra, self::JSON_FLAGS);
             if (!is_string($extraJson)) {
                 $extraJson = '{}';
             }
@@ -134,8 +134,7 @@ final class DatabaseLogHandler extends AbstractProcessingHandler
                     'extra_json' => $extraJson,
                 ]);
 
-            ++$this->writeCount;
-            if ($this->pruneInterval > 0 && ($this->writeCount % $this->pruneInterval) === 0) {
+            if ($this->pruneInterval > 0 && random_int(1, $this->pruneInterval) === 1) {
                 $this->pruneNow();
             }
         } catch (Throwable $e) {

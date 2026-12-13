@@ -98,7 +98,7 @@ final class DatabaseLogHandlerTest extends TestCase
             }
         };
 
-        // Auto-pruning via pruneInterval + oversized message truncation
+        // Auto-pruning via probabilistic pruneInterval=1 + oversized message truncation + empty context_json='{}'
         $autoPruneConn = new InMemoryConnection();
         (new LoggingSchemaInstaller($autoPruneConn))->install();
         $autoHandler = new DatabaseLogHandler(
@@ -106,7 +106,7 @@ final class DatabaseLogHandlerTest extends TestCase
             level: Level::Warning,
             maxRows: 1,
             retentionDays: 14,
-            pruneInterval: 2,
+            pruneInterval: 1,
             clock: $clock,
         );
         $autoHandler->handle(new LogRecord($clock->now(), 'app', Level::Warning, 'first-auto'));
@@ -118,6 +118,7 @@ final class DatabaseLogHandlerTest extends TestCase
         self::assertMatchesRegularExpression('/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $autoRows[0]['id']);
         self::assertIsString($autoRows[0]['message']);
         self::assertSame(8_192, strlen($autoRows[0]['message']));
+        self::assertSame('{}', $autoRows[0]['context_json']);
         self::assertSame('{"_truncated":true}', $autoRows[0]['extra_json']);
 
         $handler = new DatabaseLogHandler(

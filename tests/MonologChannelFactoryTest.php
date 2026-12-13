@@ -231,4 +231,96 @@ final class MonologChannelFactoryTest extends TestCase
         self::assertCount(1, $warnings);
         self::assertStringContainsString('DB offline at boot', $warnings[0]);
     }
+
+    public function testFaultIsolatesCrashingCustomProcessorAndEmitsTruncatedFlagEndToEnd(): void
+    {
+        $crashingProcessor = new class implements ProcessorInterface {
+            public int $calls = 0;
+
+            public function __invoke(LogRecord $record): LogRecord
+            {
+                ++$this->calls;
+
+                throw new RuntimeException('Custom processor exploded');
+            }
+        };
+
+        $processorProvider = new readonly class ($crashingProcessor) implements LogProcessorProviderInterface {
+            public function __construct(private ProcessorInterface $processor) {}
+
+            public function processorsForChannel(string $channel): array
+            {
+                return [$this->processor];
+            }
+        };
+
+        $stream = fopen('php://memory', 'r+b');
+        self::assertIsResource($stream);
+
+        $warnings = [];
+        $fallback = new FallbackStreamWriter(static function (string $line) use (&$warnings): void {
+            $warnings[] = $line;
+        });
+
+        $factory = new MonologChannelFactory(
+            config: new LoggingConfig(sinks: [LogSink::Stderr], level: Level::Debug, format: LogFormat::Json),
+            fallback: $fallback,
+            processorProviders: [$processorProvider],
+            stderrStream: $stream,
+        );
+
+        $deep = 'leaf';
+        for ($i = 0; $i < 12; ++$i) {
+            $deep = ['lvl' => $deep];
+        }
+
+        $logger = $factory->channel('app');
+        $logger->error('first-with-deep-context', ['deep' => $deep, 'X-Api-Key' => 'dummy-key']);
+        $logger->info('second-after-processor-trip');
+
+        // Crashing custom processor tripped once and did NOT block logging or final redaction
+        self::assertSame(1, $crashingProcessor->calls);
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('Custom processor exploded', $warnings[0]);
+
+        rewind($stream);
+        $raw = stream_get_contents($stream);
+        self::assertIsString($raw);
+        $lines = array_values(array_filter(explode("\n", trim($raw)), static fn(string $l): bool => $l !== ''));
+        self::assertCount(2, $lines);
+
+        /** @var array<string, mixed> $first */
+        $first = json_decode($lines[0], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($first['extra']);
+        self::assertTrue($first['extra']['_truncated'] ?? false);
+        self::assertIsArray($first['context']);
+        self::assertSame('[REDACTED]', $first['context']['X-Api-Key']);
+
+        fclose($stream);
+    }
+
+    public function testSharesDatabaseSinkCircuitBreakerAcrossMultipleChannels(): void
+    {
+        $warnings = [];
+        $fallback = new FallbackStreamWriter(static function (string $line) use (&$warnings): void {
+            $warnings[] = $line;
+        });
+
+        $factory = new MonologChannelFactory(
+            config: new LoggingConfig(sinks: [LogSink::Db], level: Level::Debug, dbLevel: Level::Warning),
+            fallback: $fallback,
+            connectionLoader: static function (): never {
+                throw new RuntimeException('Cannot connect pgsql://u:secret@db:5432/app');
+            },
+        );
+
+        $factory->channel('routing')->error('route-err');
+        $factory->channel('entity')->error('entity-err');
+        $factory->channel('user')->error('user-err');
+
+        // Strictly ONE scrubbed warning emitted across all three channels
+        self::assertCount(1, $warnings);
+        self::assertStringNotContainsString('secret', $warnings[0]);
+        self::assertStringContainsString('pgsql://u:[REDACTED]@db:5432/app', $warnings[0]);
+    }
 }

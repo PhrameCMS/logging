@@ -7,6 +7,7 @@ namespace PhrameCms\Logging;
 use Closure;
 use DateTimeZone;
 use InvalidArgumentException;
+use Monolog\Handler\FilterHandler;
 use Monolog\Handler\FingersCrossed\ErrorLevelActivationStrategy;
 use Monolog\Handler\FingersCrossedHandler;
 use Monolog\Handler\HandlerInterface;
@@ -35,6 +36,7 @@ use PhrameCms\Logging\Handler\FallbackStreamWriter;
 use PhrameCms\Logging\Handler\FaultTolerantHandler;
 use PhrameCms\Logging\Handler\RotatingJsonlFileHandler;
 use PhrameCms\Logging\Processor\AmbientContextProcessor;
+use PhrameCms\Logging\Processor\FaultTolerantProcessor;
 use PhrameCms\Logging\Processor\SecretRedactionProcessor;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
@@ -58,6 +60,9 @@ final class MonologChannelFactory implements LoggerChannelFactoryInterface
     private readonly ?Closure $connectionLoader;
 
     private ?LoggingRuntimeSettings $resolvedRuntimeSettings = null;
+    private ?RotatingJsonlFileHandler $sharedFileHandler = null;
+    private ?DatabaseLogHandler $sharedDatabaseHandler = null;
+    private bool $databaseHandlerAttempted = false;
 
     /** @var resource|string */
     private readonly mixed $stderrStream;
@@ -215,16 +220,21 @@ final class MonologChannelFactory implements LoggerChannelFactoryInterface
             return null;
         }
 
-        $handler = new RotatingJsonlFileHandler(
-            logDir: $this->config->logDir,
-            maxFiles: $this->config->maxFiles,
-            level: $level,
-            clock: $this->clock,
-            fallback: $this->fallback,
-        );
-        $handler->setFormatter(new CanonicalJsonLineFormatter());
+        if ($this->sharedFileHandler === null) {
+            $fileHandler = new RotatingJsonlFileHandler(
+                logDir: $this->config->logDir,
+                maxFiles: $this->config->maxFiles,
+                level: Level::Debug,
+                clock: $this->clock,
+                fallback: $this->fallback,
+            );
+            $fileHandler->setFormatter(new CanonicalJsonLineFormatter());
+            $this->sharedFileHandler = $fileHandler;
+        }
 
-        return $this->maybeWrapFingersCrossed($handler);
+        $filtered = new FilterHandler($this->sharedFileHandler, $level);
+
+        return $this->maybeWrapFingersCrossed($filtered);
     }
 
     private function buildSyslogHandler(Level $level): HandlerInterface
@@ -245,32 +255,39 @@ final class MonologChannelFactory implements LoggerChannelFactoryInterface
             return null;
         }
 
-        try {
-            $connection = ($this->connectionLoader)();
-        } catch (Throwable $e) {
-            $this->fallback->warn(sprintf(
-                'Database log sink unavailable (%s: %s); continuing without DB sink.',
-                $e::class,
-                $e->getMessage(),
-            ));
+        if (!$this->databaseHandlerAttempted) {
+            $this->databaseHandlerAttempted = true;
 
-            return null;
+            try {
+                $connection = ($this->connectionLoader)();
+            } catch (Throwable $e) {
+                $this->fallback->warn(sprintf(
+                    'Database log sink unavailable (%s: %s); continuing without DB sink.',
+                    $e::class,
+                    $e->getMessage(),
+                ));
+                $connection = null;
+            }
+
+            if ($connection !== null) {
+                $this->sharedDatabaseHandler = new DatabaseLogHandler(
+                    connection: $connection,
+                    level: $this->config->dbLevel,
+                    maxRows: $runtimeSettings->dbMaxRows,
+                    retentionDays: $runtimeSettings->dbRetentionDays,
+                    clock: $this->clock,
+                    fallback: $this->fallback,
+                );
+            }
         }
 
-        if ($connection === null) {
+        if ($this->sharedDatabaseHandler === null) {
             return null;
         }
 
         $effectiveLevel = Level::fromValue(max($channelLevel->value, $this->config->dbLevel->value));
 
-        return new DatabaseLogHandler(
-            connection: $connection,
-            level: $effectiveLevel,
-            maxRows: $runtimeSettings->dbMaxRows,
-            retentionDays: $runtimeSettings->dbRetentionDays,
-            clock: $this->clock,
-            fallback: $this->fallback,
-        );
+        return new FilterHandler($this->sharedDatabaseHandler, $effectiveLevel);
     }
 
     private function maybeWrapFingersCrossed(HandlerInterface $handler): HandlerInterface
@@ -310,7 +327,11 @@ final class MonologChannelFactory implements LoggerChannelFactoryInterface
 
         foreach ($this->processorProviders as $provider) {
             foreach ($provider->processorsForChannel($channel) as $customProcessor) {
-                $processors[] = $customProcessor;
+                $processors[] = new FaultTolerantProcessor(
+                    inner: $customProcessor,
+                    fallback: $this->fallback,
+                    label: $customProcessor::class,
+                );
             }
         }
 

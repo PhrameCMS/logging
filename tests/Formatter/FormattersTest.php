@@ -90,7 +90,7 @@ final class FormattersTest extends TestCase
             channel: 'app',
             level: Level::Info,
             message: 'deep',
-            context: ['nested' => $deep, 'err' => new RuntimeException('boom'), 'nan' => NAN],
+            context: ['nested' => $deep, 'err' => self::buildDeepException(30), 'nan' => NAN],
         ));
 
         /** @var array<string, mixed> $decodedDeep */
@@ -100,10 +100,22 @@ final class FormattersTest extends TestCase
         self::assertStringContainsString('[MAX_DEPTH]', $deepLine);
         self::assertIsArray($decodedDeep['context']);
         self::assertSame('NAN', $decodedDeep['context']['nan']);
+        self::assertIsArray($decodedDeep['context']['err']);
+        self::assertIsArray($decodedDeep['context']['err']['trace']);
+        self::assertCount(CanonicalJsonLineFormatter::MAX_TRACE_FRAMES, $decodedDeep['context']['err']['trace']);
 
         // Batch formatting
         $batch = $formatter->formatBatch([$record, $record]);
         self::assertCount(2, explode("\n", trim($batch)));
+    }
+
+    private static function buildDeepException(int $remaining): RuntimeException
+    {
+        if ($remaining <= 0) {
+            return new RuntimeException('boom');
+        }
+
+        return self::buildDeepException($remaining - 1);
     }
 
     public function testSafeLineFormatterNeutralizesCrlfAndAnsiEscapeSequences(): void

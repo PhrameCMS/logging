@@ -56,10 +56,17 @@ final class SecretRedactionProcessorTest extends TestCase
             message: 'Failed connecting to pgsql://admin:MyDbP4ss@10.0.0.5:5432/cms with Bearer sample.header.sig',
             context: [
                 'api_key' => 'dummy-key-value',
+                'X-Api-Key' => 'dummy-header-key',
+                'api-key' => 'dummy-hyphen-key',
+                'session-id' => 'dummy-session-val',
+                'private-key' => 'dummy-priv-val',
+                'credit-card' => '4111-1111-1111-1111',
                 'authorization' => 'Basic dXNlcjpwYXNz',
                 'token_id' => 'tok-42',
+                'token-id' => 'tok-44',
                 'tokenid' => 'tok-43',
                 'token_prefix' => 'phr_1234',
+                'token-prefix' => 'phr_9999',
                 'tokenprefix' => 'phr_5678',
                 'raw_token' => 'dummy-token-value',
                 'nested' => [
@@ -67,6 +74,7 @@ final class SecretRedactionProcessorTest extends TestCase
                     'csrf_token' => 'csrf123',
                     'safe' => 'Basic dXNlcjpwYXNz',
                     'connection_info' => 'mysql://root:r00tpass@127.0.0.1:3306/app',
+                    'redis_info' => 'redis://:redispass@127.0.0.1:6379/0',
                     'dsn_url' => 'mysql://root:r00tpass@127.0.0.1:3306/app',
                 ],
                 'enum' => LogFormat::Json,
@@ -93,10 +101,17 @@ final class SecretRedactionProcessorTest extends TestCase
             $processed->message,
         );
         self::assertSame('[REDACTED]', $processed->context['api_key']);
+        self::assertSame('[REDACTED]', $processed->context['X-Api-Key']);
+        self::assertSame('[REDACTED]', $processed->context['api-key']);
+        self::assertSame('[REDACTED]', $processed->context['session-id']);
+        self::assertSame('[REDACTED]', $processed->context['private-key']);
+        self::assertSame('[REDACTED]', $processed->context['credit-card']);
         self::assertSame('[REDACTED]', $processed->context['authorization']);
         self::assertSame('tok-42', $processed->context['token_id']);
+        self::assertSame('tok-44', $processed->context['token-id']);
         self::assertSame('tok-43', $processed->context['tokenid']);
         self::assertSame('phr_1234', $processed->context['token_prefix']);
+        self::assertSame('phr_9999', $processed->context['token-prefix']);
         self::assertSame('phr_5678', $processed->context['tokenprefix']);
         self::assertSame('[REDACTED]', $processed->context['raw_token']);
         self::assertIsArray($processed->context['nested']);
@@ -104,6 +119,7 @@ final class SecretRedactionProcessorTest extends TestCase
         self::assertSame('[REDACTED]', $processed->context['nested']['csrf_token']);
         self::assertSame('Basic [REDACTED]', $processed->context['nested']['safe']);
         self::assertSame('mysql://root:[REDACTED]@127.0.0.1:3306/app', $processed->context['nested']['connection_info']);
+        self::assertSame('redis://:[REDACTED]@127.0.0.1:6379/0', $processed->context['nested']['redis_info']);
         self::assertSame('[REDACTED]', $processed->context['nested']['dsn_url']);
         self::assertSame('json', $processed->context['enum']);
         self::assertSame('2026-12-13T12:00:00+00:00', $processed->context['date']);
@@ -152,6 +168,30 @@ final class SecretRedactionProcessorTest extends TestCase
 
         $encodedDeep = json_encode($processed->context['deep'], JSON_THROW_ON_ERROR);
         self::assertStringContainsString('[MAX_DEPTH]', $encodedDeep);
+        self::assertTrue($processed->extra['_truncated'] ?? false);
+
+        // Deep (>25 frame) stack trace also sets _truncated and caps at MAX_TRACE_FRAMES
+        $deepException = self::buildDeepException(30);
+        $traceProcessed = $redactor(new LogRecord(
+            datetime: new DateTimeImmutable('now', new DateTimeZone('UTC')),
+            channel: 'app',
+            level: Level::Error,
+            message: 'deep trace',
+            context: ['exception' => $deepException],
+        ));
+        self::assertIsArray($traceProcessed->context['exception']);
+        self::assertIsArray($traceProcessed->context['exception']['trace']);
+        self::assertCount(SecretRedactionProcessor::MAX_TRACE_FRAMES, $traceProcessed->context['exception']['trace']);
+        self::assertTrue($traceProcessed->extra['_truncated'] ?? false);
+    }
+
+    private static function buildDeepException(int $remaining): RuntimeException
+    {
+        if ($remaining <= 0) {
+            return new RuntimeException('deep-stack-failure');
+        }
+
+        return self::buildDeepException($remaining - 1);
     }
 
     public function testAmbientContextProcessorMergesWithoutOverwritingExplicitExtra(): void

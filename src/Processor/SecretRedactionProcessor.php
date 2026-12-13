@@ -50,9 +50,14 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
 
     public function __invoke(LogRecord $record): LogRecord
     {
+        $truncated = false;
         $redactedMessage = self::scrubString($record->message);
-        $redactedContext = self::redactArray($record->context, 0);
-        $redactedExtra = self::redactArray($record->extra, 0);
+        $redactedContext = self::redactArray($record->context, 0, $truncated);
+        $redactedExtra = self::redactArray($record->extra, 0, $truncated);
+
+        if ($truncated) {
+            $redactedExtra['_truncated'] = true;
+        }
 
         return $record->with(
             message: $redactedMessage,
@@ -67,9 +72,9 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
             return $value;
         }
 
-        // Inline DSN credentials: scheme://user:pass@host -> scheme://user:[REDACTED]@host
+        // Inline DSN credentials: scheme://[user]:pass@host -> scheme://[user]:[REDACTED]@host
         $scrubbed = preg_replace(
-            '/\b([a-z][a-z0-9+.-]*:\/\/[^:@\/\s]+:)([^@\/\s]+)(@)/i',
+            '/\b([a-z][a-z0-9+.-]*:\/\/[^:@\/\s]*:)([^@\/\s]+)(@)/i',
             '$1' . self::REDACTED_VALUE . '$3',
             $value,
         );
@@ -95,7 +100,7 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
 
     public static function isSensitiveKey(string $key): bool
     {
-        $normalized = strtolower(trim($key));
+        $normalized = str_replace('-', '_', strtolower(trim($key)));
         if ($normalized === '' || in_array($normalized, self::SAFE_KEY_ALLOWLIST, true)) {
             return false;
         }
@@ -113,7 +118,7 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
      * @param array<array-key, mixed> $data
      * @return array<array-key, mixed>
      */
-    private static function redactArray(array $data, int $depth): array
+    private static function redactArray(array $data, int $depth, bool &$truncated): array
     {
         $sanitized = [];
 
@@ -123,28 +128,30 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
                 continue;
             }
 
-            $sanitized[$key] = self::redactValue($value, $depth + 1);
+            $sanitized[$key] = self::redactValue($value, $depth + 1, $truncated);
         }
 
         return $sanitized;
     }
 
-    private static function redactValue(mixed $value, int $depth): mixed
+    private static function redactValue(mixed $value, int $depth, bool &$truncated): mixed
     {
         if (is_string($value)) {
             return self::scrubString($value);
         }
 
         if ($value instanceof Throwable) {
-            return self::normalizeThrowable($value, $depth);
+            return self::normalizeThrowable($value, $depth, $truncated);
         }
 
         if (is_array($value)) {
             if ($depth >= self::MAX_DEPTH) {
+                $truncated = true;
+
                 return '[MAX_DEPTH]';
             }
 
-            return self::redactArray($value, $depth);
+            return self::redactArray($value, $depth, $truncated);
         }
 
         if ($value === null || is_int($value) || is_float($value) || is_bool($value)) {
@@ -173,12 +180,15 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
     /**
      * @return array<string, mixed>
      */
-    private static function normalizeThrowable(Throwable $exception, int $depth): array
+    private static function normalizeThrowable(Throwable $exception, int $depth, bool &$truncated): array
     {
         $rawTrace = $exception->getTraceAsString();
         $lines = $rawTrace === '' ? [] : explode("\n", $rawTrace);
-        $trace = [];
+        if (count($lines) > self::MAX_TRACE_FRAMES) {
+            $truncated = true;
+        }
 
+        $trace = [];
         foreach (array_slice($lines, 0, self::MAX_TRACE_FRAMES) as $line) {
             $trace[] = self::scrubString($line);
         }
@@ -192,8 +202,12 @@ final readonly class SecretRedactionProcessor implements ProcessorInterface
         ];
 
         $previous = $exception->getPrevious();
-        if ($previous !== null && $depth < self::MAX_DEPTH) {
-            $normalized['previous'] = self::normalizeThrowable($previous, $depth + 1);
+        if ($previous !== null) {
+            if ($depth < self::MAX_DEPTH) {
+                $normalized['previous'] = self::normalizeThrowable($previous, $depth + 1, $truncated);
+            } else {
+                $truncated = true;
+            }
         }
 
         return $normalized;

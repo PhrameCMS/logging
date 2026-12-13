@@ -8,6 +8,7 @@ use Closure;
 use DateTimeZone;
 use PhrameCms\Core\Clock\SystemClock;
 use PhrameCms\Logging\Formatter\SafeLineFormatter;
+use PhrameCms\Logging\Processor\SecretRedactionProcessor;
 use Psr\Clock\ClockInterface;
 
 final readonly class FallbackStreamWriter
@@ -37,7 +38,8 @@ final readonly class FallbackStreamWriter
     public function warn(string $message): void
     {
         $timestamp = $this->clock->now()->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.uP');
-        $line = sprintf('[%s] logging.WARNING: %s', $timestamp, SafeLineFormatter::sanitize($message)) . "\n";
+        $scrubbed = SecretRedactionProcessor::scrubString($message);
+        $line = sprintf('[%s] logging.WARNING: %s', $timestamp, SafeLineFormatter::sanitize($scrubbed)) . "\n";
 
         ($this->writer)($line);
     }

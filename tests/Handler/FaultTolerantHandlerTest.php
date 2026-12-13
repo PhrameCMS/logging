@@ -95,5 +95,17 @@ final class FaultTolerantHandlerTest extends TestCase
         self::assertTrue($h3->isTripped());
         self::assertCount(1, $w3);
         self::assertStringContainsString('close boom', $w3[0]);
+
+        // FallbackStreamWriter scrubs inline DSN credentials and Bearer tokens before writing
+        $scrubbedWarnings = [];
+        $scrubbedFallback = new FallbackStreamWriter(static function (string $l) use (&$scrubbedWarnings): void {
+            $scrubbedWarnings[] = $l;
+        });
+        $scrubbedFallback->warn('Failed pgsql://admin:topsecret@db:5432/cms with Bearer secret.jwt.val');
+        self::assertCount(1, $scrubbedWarnings);
+        self::assertStringNotContainsString('topsecret', $scrubbedWarnings[0]);
+        self::assertStringNotContainsString('secret.jwt.val', $scrubbedWarnings[0]);
+        self::assertStringContainsString('pgsql://admin:[REDACTED]@db:5432/cms', $scrubbedWarnings[0]);
+        self::assertStringContainsString('Bearer [REDACTED]', $scrubbedWarnings[0]);
     }
 }
