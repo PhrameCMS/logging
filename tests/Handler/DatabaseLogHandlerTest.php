@@ -126,7 +126,7 @@ final class DatabaseLogHandlerTest extends TestCase
             level: Level::Warning,
             maxRows: 100,
             retentionDays: 14,
-            pruneInterval: 100,
+            pruneInterval: 0,
             clock: $clock,
         );
 
@@ -200,7 +200,7 @@ final class DatabaseLogHandlerTest extends TestCase
             level: Level::Warning,
             maxRows: 2,
             retentionDays: 7,
-            pruneInterval: 100,
+            pruneInterval: 0,
             clock: $clock,
         );
 
@@ -313,6 +313,7 @@ final class DatabaseLogHandlerTest extends TestCase
         $reentrantHandler = new DatabaseLogHandler(
             connection: $reentrantConnection,
             level: Level::Warning,
+            pruneInterval: 0,
             fallback: $fallback,
         );
         $reentrantConnection->handler = $reentrantHandler;
