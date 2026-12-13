@@ -38,6 +38,7 @@ use PhrameCms\Logging\Operation\LogPruneOperation;
 use PhrameCms\Logging\Reader\DatabaseLogReader;
 use PhrameCms\Logging\Reader\NullLogReader;
 use PhrameCms\Logging\Schema\LoggingSchemaInstaller;
+use PhrameCms\User\Security\RbacPolicyEnforcer;
 use PhrameCms\User\UserModule;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
@@ -263,10 +264,14 @@ final class LogCliCommandsTest extends TestCase
         $kernel->boot();
 
         $container = $kernel->container();
+        self::assertInstanceOf(RbacPolicyEnforcer::class, $container->get(PolicyEnforcerInterface::class));
+
         $connection = $container->getTyped(ConnectionInterface::class, ConnectionInterface::class);
         (new LoggingSchemaInstaller($connection))->install();
 
-        $now = new DateTimeImmutable('2026-12-13T12:00:00.000000+00:00', new DateTimeZone('UTC'));
+        $now = $container->getTyped(ClockInterface::class, ClockInterface::class)
+            ->now()
+            ->setTimezone(new DateTimeZone('UTC'));
         $handler = new DatabaseLogHandler($connection, Level::Debug, pruneInterval: 0);
         $handler->handle(new LogRecord($now->modify('-40 days'), 'routing', Level::Warning, 'rbac-cli-old-warn'));
         $handler->handle(new LogRecord($now, 'database', Level::Error, 'rbac-cli-recent-err'));
