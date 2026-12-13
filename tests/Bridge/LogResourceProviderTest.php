@@ -98,7 +98,22 @@ final class LogResourceProviderTest extends TestCase
             $this->addToAssertionCount(1);
         }
 
-        // Out-of-range limit rejected
+        // Custom defaultLimit is honored when reading
+        $limitedProvider = new LogResourceProvider($registry, $bus, 1, $policy);
+        $limitedContent = $limitedProvider->read(LogResourceProvider::RECENT_URI, $authorized);
+        /** @var array<string, mixed> $limitedDecoded */
+        $limitedDecoded = json_decode($limitedContent->text, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame(1, $limitedDecoded['count']);
+        self::assertSame(1, $limitedDecoded['limit']);
+
+        // Out-of-range limits rejected (both < 1 and > 200)
+        try {
+            new LogResourceProvider($registry, $bus, 201, $policy);
+            self::fail('Expected InvalidArgumentException for defaultLimit 201.');
+        } catch (InvalidArgumentException) {
+            $this->addToAssertionCount(1);
+        }
+
         $this->expectException(InvalidArgumentException::class);
         new LogResourceProvider($registry, $bus, 0, $policy);
     }

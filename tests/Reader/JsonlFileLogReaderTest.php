@@ -41,8 +41,13 @@ final class JsonlFileLogReaderTest extends TestCase
         ]) . "\n");
 
         file_put_contents($day2, implode("\n", [
-            self::line('2026-12-12T09:00:00.000000+00:00', 'error', 'acme.custom', 'day2-err database timeout', 'c-3', 'mcp', 'agent:1', 'entity.create'),
+            self::line('2026-12-12T09:00:00.000000+00:00', 'error', 'acme.custom', 'day2-err database timeout', 'c-3', 'mcp', 'agent:1', 'entity.create', ['extra_k' => 'extra_v'], 'log_99'),
             self::line('2026-12-12T10:00:00.000000+00:00', 'critical', 'php', 'day2-fatal memory', 'c-4', 'http', 'user:1', 'entity.update'),
+            '{"timestamp":123,"level":"info","channel":"app","message":"bad-ts"}',
+            '{"timestamp":"2026-12-12T10:01:00+00:00","level":123,"channel":"app","message":"bad-lvl"}',
+            '{"timestamp":"2026-12-12T10:01:00+00:00","level":"info","channel":123,"message":"bad-ch"}',
+            '{"timestamp":"2026-12-12T10:01:00+00:00","level":"info","channel":"app","message":123}',
+            '"scalar-json-ignored"',
             '{malformed partial tail line',
         ]) . "\n");
 
@@ -89,6 +94,33 @@ final class JsonlFileLogReaderTest extends TestCase
             ));
             self::assertSame(1, $byFields->total);
             self::assertSame('day2-err database timeout', $byFields->records[0]->message);
+            self::assertSame([
+                'id' => 'log_99',
+                'timestamp' => '2026-12-12T09:00:00.000000+00:00',
+                'level' => 'error',
+                'channel' => 'acme.custom',
+                'message' => 'day2-err database timeout',
+                'correlation_id' => 'c-3',
+                'transport' => 'mcp',
+                'actor_id' => 'agent:1',
+                'actor_type' => 'human',
+                'operation' => 'entity.create',
+                'context' => ['k' => 'v'],
+                'extra' => ['extra_k' => 'extra_v'],
+            ], $byFields->records[0]->toArray());
+
+            // Exact boundary since/until matching and non-matching
+            self::assertSame(1, $reader->query(new LogQuery(
+                since: new DateTimeImmutable('2026-12-12T09:00:00+00:00'),
+                until: new DateTimeImmutable('2026-12-12T09:00:00+00:00'),
+            ))->total);
+            self::assertSame(0, $reader->query(new LogQuery(since: new DateTimeImmutable('2026-12-13T00:00:00+00:00')))->total);
+            self::assertSame(0, $reader->query(new LogQuery(until: new DateTimeImmutable('2026-12-11T09:00:00+00:00')))->total);
+            self::assertSame(0, $reader->query(new LogQuery(search: 'nonexistent-needle'))->total);
+            self::assertSame(0, $reader->query(new LogQuery(actorId: 'nobody'))->total);
+            self::assertSame(0, $reader->query(new LogQuery(operation: 'op.none'))->total);
+            self::assertSame(0, $reader->query(new LogQuery(transport: 'internal'))->total);
+            self::assertSame(0, $reader->query(new LogQuery(correlationId: 'c-none'))->total);
 
             // Channels includes standard + observed custom channel
             $channels = $reader->channels();
@@ -109,9 +141,14 @@ final class JsonlFileLogReaderTest extends TestCase
     {
         $missing = new JsonlFileLogReader($this->tempDir . '/does-not-exist');
         self::assertFalse($missing->isAvailable());
-        $missingResult = $missing->query(new LogQuery());
+        $missingResult = $missing->query(new LogQuery(limit: 1, offset: 0));
         self::assertFalse($missingResult->available);
+        self::assertFalse($missingResult->truncated);
+        self::assertSame(0, $missingResult->total);
+        self::assertSame(1, $missingResult->limit);
+        self::assertSame(0, $missingResult->offset);
         self::assertSame([], $missingResult->records);
+        self::assertContains('routing', $missing->channels());
 
         $symlinkDir = $this->tempDir . '/link-dir';
         symlink($this->tempDir, $symlinkDir);
@@ -121,10 +158,13 @@ final class JsonlFileLogReaderTest extends TestCase
         self::assertFalse($nullReader->isAvailable());
         self::assertSame(LogReaderInterface::SOURCE_NONE, $nullReader->source());
         self::assertSame([], $nullReader->channels());
-        $nullResult = $nullReader->query(new LogQuery(limit: 10, offset: 5));
+        $nullResult = $nullReader->query(new LogQuery(limit: 200, offset: 5));
         self::assertFalse($nullResult->available);
-        self::assertSame(10, $nullResult->limit);
+        self::assertFalse($nullResult->truncated);
+        self::assertSame(0, $nullResult->total);
+        self::assertSame(200, $nullResult->limit);
         self::assertSame(5, $nullResult->offset);
+        self::assertSame([], $nullResult->records);
 
         try {
             new LogQuery(limit: 0);
@@ -133,10 +173,20 @@ final class JsonlFileLogReaderTest extends TestCase
             $this->addToAssertionCount(1);
         }
 
+        try {
+            new LogQuery(limit: 201);
+            self::fail('Expected InvalidArgumentException for limit 201.');
+        } catch (InvalidArgumentException) {
+            $this->addToAssertionCount(1);
+        }
+
         $this->expectException(InvalidArgumentException::class);
         new LogQuery(offset: -1);
     }
 
+    /**
+     * @param array<string, mixed> $extra
+     */
     private static function line(
         string $timestamp,
         string $level,
@@ -146,8 +196,10 @@ final class JsonlFileLogReaderTest extends TestCase
         ?string $transport = null,
         ?string $actorId = null,
         ?string $operation = null,
+        array $extra = [],
+        ?string $id = null,
     ): string {
-        return json_encode([
+        $payload = [
             'timestamp' => $timestamp,
             'level' => $level,
             'channel' => $channel,
@@ -158,8 +210,13 @@ final class JsonlFileLogReaderTest extends TestCase
             'actor_type' => $actorId !== null ? 'human' : null,
             'operation' => $operation,
             'context' => ['k' => 'v'],
-            'extra' => [],
-        ], JSON_THROW_ON_ERROR);
+            'extra' => $extra,
+        ];
+        if ($id !== null) {
+            $payload['id'] = $id;
+        }
+
+        return json_encode($payload, JSON_THROW_ON_ERROR);
     }
 
     private function removeTree(string $path): void

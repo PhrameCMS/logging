@@ -25,7 +25,14 @@ final class DatabaseLogReaderTest extends TestCase
 
         self::assertSame(LogReaderInterface::SOURCE_DB, $reader->source());
         self::assertFalse($reader->isAvailable());
-        self::assertFalse($reader->query(new LogQuery())->available);
+        $unavailable = $reader->query(new LogQuery(limit: 10, offset: 2));
+        self::assertFalse($unavailable->available);
+        self::assertFalse($unavailable->truncated);
+        self::assertSame(0, $unavailable->total);
+        self::assertSame(10, $unavailable->limit);
+        self::assertSame(2, $unavailable->offset);
+        self::assertSame([], $unavailable->records);
+        self::assertContains('routing', $reader->channels());
 
         (new LoggingSchemaInstaller($connection))->install();
         self::assertTrue($reader->isAvailable());

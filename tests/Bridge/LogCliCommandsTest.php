@@ -84,25 +84,38 @@ final class LogCliCommandsTest extends TestCase
         self::assertIsArray($decoded['records'][0]);
         self::assertSame('recent-cli-err', $decoded['records'][0]['message']);
 
-        // 2. log:list table mode
-        [$tableCode, $tableOut] = self::runCli($app, ['bin/phrame', 'log:list', '--channel=database']);
+        // 2. log:list table mode with filters + empty result text
+        [$tableCode, $tableOut] = self::runCli($app, ['bin/phrame', 'log:list', '--channel=database', '--level=error', '--correlation-id=c-new', '--search=recent', '--offset=0']);
         self::assertSame(ExitCode::Ok, $tableCode);
         self::assertStringContainsString('recent-cli-err', $tableOut);
         self::assertStringContainsString('c-new', $tableOut);
 
-        // 3. log:list invalid integer option -> ValidationError
+        [$emptyCode, $emptyOut] = self::runCli($app, ['bin/phrame', 'log:list', '--search=does-not-exist']);
+        self::assertSame(ExitCode::Ok, $emptyCode);
+        self::assertStringContainsString('No matching log entries found.', $emptyOut);
+
+        // 3. log:list invalid integer options -> ValidationError
         [$badCode] = self::runCli($app, ['bin/phrame', 'log:list', '--limit=abc']);
         self::assertSame(ExitCode::ValidationError, $badCode);
+        [$badOffCode] = self::runCli($app, ['bin/phrame', 'log:list', '--offset=abc']);
+        self::assertSame(ExitCode::ValidationError, $badOffCode);
 
-        // 4. log:tail --json & standard mode
-        [$tailJsonCode, $tailJsonOut] = self::runCli($app, ['bin/phrame', 'log:tail', '--lines=10', '--json']);
+        // 4. log:tail --json, filters, standard mode & validation errors
+        [$tailJsonCode, $tailJsonOut] = self::runCli($app, ['bin/phrame', 'log:tail', '--lines=10', '--min-level=error', '--channel=database', '--correlation-id=c-new', '--json']);
         self::assertSame(ExitCode::Ok, $tailJsonCode);
         /** @var array<string, mixed> $tailDecoded */
         $tailDecoded = json_decode($tailJsonOut, true, 512, JSON_THROW_ON_ERROR);
         self::assertTrue($tailDecoded['available']);
-        self::assertCount(2, is_array($tailDecoded['records'] ?? null) ? $tailDecoded['records'] : []);
+        self::assertCount(1, is_array($tailDecoded['records'] ?? null) ? $tailDecoded['records'] : []);
 
-        // 5. log:tail --follow picks up newly appended entries cleanly
+        [$badLines0] = self::runCli($app, ['bin/phrame', 'log:tail', '--lines=0']);
+        self::assertSame(ExitCode::ValidationError, $badLines0);
+        [$badLines201] = self::runCli($app, ['bin/phrame', 'log:tail', '--lines=201']);
+        self::assertSame(ExitCode::ValidationError, $badLines201);
+        [$badTailLevel] = self::runCli($app, ['bin/phrame', 'log:tail', '--min-level=notalevel']);
+        self::assertSame(ExitCode::ValidationError, $badTailLevel);
+
+        // 5. log:tail --follow picks up newly appended entries and deduplicates identical entries
         $streamingReader = new class implements LogReaderInterface {
             private int $calls = 0;
 
@@ -120,10 +133,14 @@ final class LogCliCommandsTest extends TestCase
             {
                 ++$this->calls;
                 $entries = [
-                    new LogEntry('2026-12-13T12:00:00+00:00', 'app', 'app', 'first-line', 'c-1'),
+                    new LogEntry('2026-12-13T12:00:00+00:00', 'warning', 'app', 'first-line', 'c-1', id: 'id-1'),
                 ];
                 if ($this->calls >= 2) {
-                    array_unshift($entries, new LogEntry('2026-12-13T12:00:01+00:00', 'error', 'app', 'appended-line', 'c-2'));
+                    array_unshift(
+                        $entries,
+                        new LogEntry('2026-12-13T12:00:00+00:00', 'warning', 'app', 'first-line', null, id: 'id-2'),
+                        new LogEntry('2026-12-13T12:00:01+00:00', 'error', 'app', 'appended-line', 'c-2', id: 'id-3'),
+                    );
                 }
 
                 return new LogQueryResult($entries, count($entries), $query->limit, $query->offset, self::SOURCE_FILE, true);
@@ -137,22 +154,33 @@ final class LogCliCommandsTest extends TestCase
         $followApp = new CliApplication([new LogTailCommand($streamingReader, pollIntervalMicroseconds: 0, maxFollowPolls: 1)]);
         [$followCode, $followOut] = self::runCli($followApp, ['bin/phrame', 'log:tail', '-f', '--lines=10']);
         self::assertSame(ExitCode::Ok, $followCode);
-        self::assertStringContainsString('first-line', $followOut);
-        self::assertStringContainsString('appended-line', $followOut);
+        self::assertSame(1, substr_count($followOut, '[corr=c-1]'));
+        self::assertStringContainsString('[2026-12-13T12:00:00+00:00] app.WARNING: first-line [corr=c-1]', $followOut);
+        self::assertStringContainsString('[2026-12-13T12:00:00+00:00] app.WARNING: first-line' . "\n", $followOut);
+        self::assertStringContainsString('[2026-12-13T12:00:01+00:00] app.ERROR: appended-line [corr=c-2]', $followOut);
 
-        // 6. log:prune --dry-run --json and live execution
-        [$dryCode, $dryOut] = self::runCli($app, ['bin/phrame', 'log:prune', '--older-than-days=14', '--dry-run', '--json']);
+        // 6. log:prune --dry-run (JSON + text), --max-rows, invalid options, and live execution
+        [$dryCode, $dryOut] = self::runCli($app, ['bin/phrame', 'log:prune', '--older-than-days=14', '--max-rows=500', '--dry-run', '--json']);
         self::assertSame(ExitCode::Ok, $dryCode);
         /** @var array<string, mixed> $dryDecoded */
         $dryDecoded = json_decode($dryOut, true, 512, JSON_THROW_ON_ERROR);
         self::assertTrue($dryDecoded['dry_run']);
         self::assertSame(1, $dryDecoded['db_rows_pruned']);
 
+        [$dryTextCode, $dryTextOut] = self::runCli($app, ['bin/phrame', 'log:prune', '--older-than-days=14', '--dry-run']);
+        self::assertSame(ExitCode::Ok, $dryTextCode);
+        self::assertStringContainsString('[dry-run] Would prune 0 log file(s) and 1 database row(s).', $dryTextOut);
+
+        [$badDaysCode] = self::runCli($app, ['bin/phrame', 'log:prune', '--older-than-days=abc']);
+        self::assertSame(ExitCode::ValidationError, $badDaysCode);
+        [$badMaxRowsCode] = self::runCli($app, ['bin/phrame', 'log:prune', '--max-rows=abc']);
+        self::assertSame(ExitCode::ValidationError, $badMaxRowsCode);
+
         [$liveCode, $liveOut] = self::runCli($app, ['bin/phrame', 'log:prune', '--older-than-days=14']);
         self::assertSame(ExitCode::Ok, $liveCode);
         self::assertStringContainsString('Pruned 0 log file(s) and 1 database row(s).', $liveOut);
 
-        // 7. Unavailable store graceful output on log:list and log:tail
+        // 7. Unavailable store graceful output on log:list and log:tail (text + json)
         $nullReader = new NullLogReader();
         $nullBus = new OperationBus(
             registry: new OperationRegistry([new LogListOperation($nullReader)]),
@@ -168,6 +196,14 @@ final class LogCliCommandsTest extends TestCase
         [$nullTailCode, $nullTailOut] = self::runCli($nullApp, ['bin/phrame', 'log:tail']);
         self::assertSame(ExitCode::Ok, $nullTailCode);
         self::assertStringContainsString('No queryable log store is enabled', $nullTailOut);
+
+        [$nullTailJsonCode, $nullTailJsonOut] = self::runCli($nullApp, ['bin/phrame', 'log:tail', '--json']);
+        self::assertSame(ExitCode::Ok, $nullTailJsonCode);
+        /** @var array<string, mixed> $nullDecoded */
+        $nullDecoded = json_decode($nullTailJsonOut, true, 512, JSON_THROW_ON_ERROR);
+        self::assertFalse($nullDecoded['available']);
+        self::assertSame('none', $nullDecoded['source']);
+        self::assertSame([], $nullDecoded['records']);
     }
 
     /**

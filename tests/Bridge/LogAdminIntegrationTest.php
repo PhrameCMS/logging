@@ -67,7 +67,7 @@ final class LogAdminIntegrationTest extends TestCase
         $connection = $container->getTyped(ConnectionInterface::class, ConnectionInterface::class);
         (new LoggingSchemaInstaller($connection))->install();
 
-        // Emit an error containing an XSS attempt + correlation_id
+        // Emit an error containing an XSS attempt + correlation_id + extra, plus a plain warning without details
         $contextStore = $container->getTyped(LogContextStoreInterface::class, LogContextStoreInterface::class);
         $loggerFactory = $container->getTyped(LoggerChannelFactoryInterface::class, LoggerChannelFactoryInterface::class);
         $contextStore->with(['correlation_id' => 'corr-xss-42', 'transport' => 'http', 'operation' => 'entity.create'], static function () use ($loggerFactory): void {
@@ -76,6 +76,8 @@ final class LogAdminIntegrationTest extends TestCase
                 'password' => 'never-visible',
             ]);
         });
+        $loggerFactory->channel('database')->warning('plain-db-warn');
+        $loggerFactory->channel('core')->error('second-core-error');
 
         // Seed 3 users: no-perms, log-reader-only, log+audit reader
         $roles = $container->getTyped(RoleRepositoryInterface::class, RoleRepositoryInterface::class);
@@ -105,7 +107,7 @@ final class LogAdminIntegrationTest extends TestCase
         // 2. User with log.read ONLY gets 200, XSS escaped, redacted context, NO /admin/audit link
         $logSession = $auth->loginWithPassword('ulog', 'test-password-123');
         $logResp = $httpKernel->handle(
-            $psr17->createServerRequest('GET', 'http://localhost/admin/logs?min_level=error')
+            $psr17->createServerRequest('GET', 'http://localhost/admin/logs?min_level=error&channel=routing&transport=http&correlation_id=corr-xss-42&search=Exploit&limit=10&offset=0')
                 ->withCookieParams([SessionCookie::DEFAULT_NAME => $logSession->plaintextToken]),
         );
         self::assertSame(200, $logResp->getStatusCode());
@@ -115,7 +117,33 @@ final class LogAdminIntegrationTest extends TestCase
         self::assertStringNotContainsString('never-visible', $logHtml);
         self::assertStringContainsString('&lt;script&gt;alert(1)&lt;/script&gt;', $logHtml);
         self::assertStringContainsString('corr-xss-42', $logHtml);
+        self::assertStringContainsString('Details', $logHtml);
         self::assertStringNotContainsString('/admin/audit?correlation_id=corr-xss-42', $logHtml);
+
+        // 2b. Pagination next/prev URLs preserve filters & clamp invalid limit/offset
+        $page1 = $httpKernel->handle(
+            $psr17->createServerRequest('GET', 'http://localhost/admin/logs?min_level=warning&limit=1&offset=0')
+                ->withCookieParams([SessionCookie::DEFAULT_NAME => $logSession->plaintextToken]),
+        );
+        self::assertSame(200, $page1->getStatusCode());
+        $page1Html = (string) $page1->getBody();
+        self::assertStringContainsString('min_level=warning&amp;limit=1&amp;offset=1', $page1Html);
+
+        $page2 = $httpKernel->handle(
+            $psr17->createServerRequest('GET', 'http://localhost/admin/logs?min_level=warning&limit=1&offset=1')
+                ->withCookieParams([SessionCookie::DEFAULT_NAME => $logSession->plaintextToken]),
+        );
+        self::assertSame(200, $page2->getStatusCode());
+        $page2Html = (string) $page2->getBody();
+        self::assertStringContainsString('min_level=warning&amp;limit=1&amp;offset=2', $page2Html);
+        self::assertStringContainsString('min_level=warning&amp;limit=1"', $page2Html);
+
+        $clamped = $httpKernel->handle(
+            $psr17->createServerRequest('GET', 'http://localhost/admin/logs?limit=notanint&offset=-5&min_level=bogus&transport=invalid')
+                ->withCookieParams([SessionCookie::DEFAULT_NAME => $logSession->plaintextToken]),
+        );
+        self::assertSame(200, $clamped->getStatusCode());
+        self::assertStringContainsString('plain-db-warn', (string) $clamped->getBody());
 
         // 3. User with log.read + audit.read gets clickable /admin/audit cross-link
         $bothSession = $auth->loginWithPassword('uboth', 'test-password-123');
@@ -135,6 +163,8 @@ final class LogAdminIntegrationTest extends TestCase
                 $items = $provider->items();
                 self::assertCount(1, $items);
                 self::assertSame('/admin/logs', $items[0]->path);
+                self::assertSame('System Logs', $items[0]->label);
+                self::assertSame(75, $items[0]->weight);
                 self::assertSame('log.read', $items[0]->requiredPermission);
                 $foundMenu = true;
             }
@@ -154,7 +184,8 @@ final class LogAdminIntegrationTest extends TestCase
         $logActor = new AuthenticatedActor('u_log', ActorType::Human, ['log.read']);
         $kpis = $widget->kpiItems($logActor, new ExecutionContext($logActor, 'dash-1'));
         self::assertCount(1, $kpis);
-        self::assertSame(1, $kpis[0]['value']);
+        self::assertSame('System Errors (24h)', $kpis[0]['label']);
+        self::assertSame(2, $kpis[0]['value']);
         self::assertSame('/admin/logs?min_level=error', $kpis[0]['href'] ?? null);
 
         $noneActor = new AuthenticatedActor('u_none', ActorType::Human, []);
@@ -200,5 +231,17 @@ final class LogAdminIntegrationTest extends TestCase
         self::assertSame(200, $response->getStatusCode());
         $html = (string) $response->getBody();
         self::assertStringContainsString('Operational logs are streaming externally.', $html);
+
+        // Dashboard widget also renders 'External' when source is none
+        $widgets = $container->taggedAs(AdminDashboardWidgetInterface::SERVICE_TAG, AdminDashboardWidgetInterface::class);
+        foreach ($widgets as $widget) {
+            if ($widget instanceof LoggingDashboardWidget) {
+                $actor = new AuthenticatedActor('u_log', ActorType::Human, ['log.read']);
+                $kpis = $widget->kpiItems($actor, new ExecutionContext($actor, 'dash-ext'));
+                self::assertCount(1, $kpis);
+                self::assertSame('Streaming', $kpis[0]['value']);
+                self::assertSame('System Errors (24h)', $kpis[0]['label']);
+            }
+        }
     }
 }

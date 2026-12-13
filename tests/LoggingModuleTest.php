@@ -24,6 +24,17 @@ use PhrameCms\Logging\Config\LoggingConfig;
 use PhrameCms\Logging\Config\LoggingSettingsSchemaProvider;
 use PhrameCms\Logging\Config\LogSink;
 use PhrameCms\Logging\Contract\LogHandlerProviderInterface;
+use PhrameCms\Cli\CliApplication;
+use PhrameCms\Cli\Contract\CommandInterface;
+use PhrameCms\Logging\Contract\LogReaderInterface;
+use PhrameCms\Logging\Reader\DatabaseLogReader;
+use PhrameCms\Logging\Reader\JsonlFileLogReader;
+use PhrameCms\Logging\Reader\NullLogReader;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
+use PhrameCms\Mcp\Contract\McpResourceProviderInterface;
+use PhrameCms\Mcp\McpModule;
+use PhrameCms\Logging\Bridge\Mcp\LogResourceProvider;
 use PhrameCms\Logging\Error\PhpErrorHandler;
 use PhrameCms\Logging\LoggingModule;
 use PhrameCms\Logging\MonologChannelFactory;
@@ -192,6 +203,101 @@ final class LoggingModuleTest extends TestCase
             self::assertTrue($handler->isRegistered());
         } finally {
             $handler->unregister();
+        }
+    }
+
+    public function testAutoSelectsLogReaderByConfiguredSinkAndRegistersCliAndMcpBridges(): void
+    {
+        $tempDir = sys_get_temp_dir() . '/phrame-mod-reader-' . bin2hex(random_bytes(5));
+        mkdir($tempDir, 0o750, true);
+
+        try {
+            $policyModule = new readonly class implements ModuleInterface {
+                public function name(): string
+                {
+                    return 'test.policy';
+                }
+
+                public function dependencies(): array
+                {
+                    return [];
+                }
+
+                public function register(ContainerBuilderInterface $builder): void
+                {
+                    $builder->singleton(PolicyEnforcerInterface::class, AllowAllPolicyEnforcer::class);
+                }
+
+                public function boot(ContainerInterface $container): void {}
+            };
+
+            // 1. file sink -> JsonlFileLogReader + CLI commands + MCP resource provider
+            $fileKernel = new Kernel([
+                $policyModule,
+                new McpModule(),
+                new LoggingModule(new LoggingConfig(
+                    sinks: [LogSink::File],
+                    logDir: $tempDir,
+                    registerErrorHandlers: false,
+                )),
+            ]);
+            $fileKernel->boot();
+
+            $fileContainer = $fileKernel->container();
+            self::assertInstanceOf(JsonlFileLogReader::class, $fileContainer->get(LogReaderInterface::class));
+
+            $cliCommands = $fileContainer->taggedAs(CliApplication::COMMAND_TAG, CommandInterface::class);
+            $cliNames = array_map(static fn(CommandInterface $c): string => $c->name(), $cliCommands);
+            self::assertContains('log:list', $cliNames);
+            self::assertContains('log:tail', $cliNames);
+            self::assertContains('log:prune', $cliNames);
+
+            $mcpProviders = $fileContainer->taggedAs(McpResourceProviderInterface::SERVICE_TAG, McpResourceProviderInterface::class);
+            $hasLogResource = false;
+            foreach ($mcpProviders as $provider) {
+                if ($provider instanceof LogResourceProvider) {
+                    $hasLogResource = true;
+                }
+            }
+            self::assertTrue($hasLogResource);
+
+            // 2. db sink without table falls back to JsonlFileLogReader; with table selects DatabaseLogReader
+            $fallbackKernel = new Kernel([
+                new DatabaseModule('memory://'),
+                new LoggingModule(new LoggingConfig(
+                    sinks: [LogSink::Db, LogSink::File],
+                    logDir: $tempDir,
+                    registerErrorHandlers: false,
+                )),
+            ]);
+            $fallbackKernel->boot();
+            self::assertInstanceOf(JsonlFileLogReader::class, $fallbackKernel->container()->get(LogReaderInterface::class));
+
+            $dbKernel = new Kernel([
+                new DatabaseModule('memory://'),
+                new LoggingModule(new LoggingConfig(
+                    sinks: [LogSink::Db, LogSink::File],
+                    logDir: $tempDir,
+                    registerErrorHandlers: false,
+                )),
+            ]);
+            $dbKernel->boot();
+            $dbConnection = $dbKernel->container()->get(ConnectionInterface::class);
+            self::assertInstanceOf(ConnectionInterface::class, $dbConnection);
+            (new LoggingSchemaInstaller($dbConnection))->install();
+            self::assertInstanceOf(DatabaseLogReader::class, $dbKernel->container()->get(LogReaderInterface::class));
+
+            // 3. stderr only -> NullLogReader
+            $stderrKernel = new Kernel([
+                new LoggingModule(new LoggingConfig(
+                    sinks: [LogSink::Stderr],
+                    registerErrorHandlers: false,
+                )),
+            ]);
+            $stderrKernel->boot();
+            self::assertInstanceOf(NullLogReader::class, $stderrKernel->container()->get(LogReaderInterface::class));
+        } finally {
+            @rmdir($tempDir);
         }
     }
 }
