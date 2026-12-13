@@ -1,0 +1,190 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    {% if form_errors is not empty %}
+        <div class="alert alert-error" role="alert">
+            <strong>Log query failed:</strong>
+            <ul>
+                {% for error in form_errors %}
+                    <li>{{ error }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+    {% endif %}
+
+    {% if not available or source == 'none' %}
+        <div class="alert alert-info" role="status">
+            <strong>Operational logs are streaming externally.</strong>
+            No local queryable log store (<code>file</code> or <code>db</code> sink) is active in this environment.
+            Inspect container <code>stderr</code> or your external log aggregator, or enable the <code>file</code> or <code>db</code> sink via <code>PHRAME_LOG_SINKS</code>.
+        </div>
+    {% endif %}
+
+    {% if truncated %}
+        <div class="alert alert-warning" role="status">
+            Scan window limit reached — showing matches from the most recent log lines only. Narrow filters (such as <code>channel</code> or <code>min_level</code>) for deeper history.
+        </div>
+    {% endif %}
+
+    <section class="kpi-grid" aria-label="System logs summary">
+        <div class="kpi-card">
+            <p class="kpi-label">Shown Entries</p>
+            <p class="kpi-value">{{ record_count }}</p>
+            <p class="kpi-hint muted-text">of {{ total_count }} matched · Limit {{ filters.limit }}</p>
+        </div>
+        <div class="kpi-card">
+            <p class="kpi-label">Backing Store</p>
+            <p class="kpi-value">{{ source|upper }}</p>
+            <p class="kpi-hint muted-text">{{ available ? 'Queryable (redacted)' : 'Unavailable' }}</p>
+        </div>
+    </section>
+
+    <section class="card" aria-labelledby="logs-filters-heading">
+        <div class="card-header">
+            <h2 id="logs-filters-heading" class="card-title">Filter Operational Logs</h2>
+        </div>
+
+        <form class="form-stack" method="get" action="/admin/logs">
+            <div class="filter-grid">
+                <div class="form-field">
+                    <label class="form-label" for="log_min_level">Min Severity</label>
+                    <select class="form-select" id="log_min_level" name="min_level">
+                        <option value=""{% if filters.min_level == '' %} selected{% endif %}>All levels</option>
+                        {% for level in levels %}
+                            <option value="{{ level }}"{% if filters.min_level == level %} selected{% endif %}>{{ level|upper }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="form-field">
+                    <label class="form-label" for="log_channel">Channel</label>
+                    <select class="form-select" id="log_channel" name="channel">
+                        <option value=""{% if filters.channel == '' %} selected{% endif %}>All channels</option>
+                        {% for channel in channels %}
+                            <option value="{{ channel }}"{% if filters.channel == channel %} selected{% endif %}>{{ channel }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="form-field">
+                    <label class="form-label" for="log_transport">Transport</label>
+                    <select class="form-select" id="log_transport" name="transport">
+                        <option value=""{% if filters.transport == '' %} selected{% endif %}>All transports</option>
+                        {% for transport in transports %}
+                            <option value="{{ transport }}"{% if filters.transport == transport %} selected{% endif %}>{{ transport|upper }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="form-field">
+                    <label class="form-label" for="log_correlation_id">Correlation ID</label>
+                    <input
+                        class="form-input"
+                        id="log_correlation_id"
+                        type="text"
+                        name="correlation_id"
+                        value="{{ filters.correlation_id }}"
+                        placeholder="req_..."
+                    >
+                </div>
+
+                <div class="form-field filter-field-wide">
+                    <label class="form-label" for="log_search">Message Search</label>
+                    <input
+                        class="form-input"
+                        id="log_search"
+                        type="text"
+                        name="search"
+                        value="{{ filters.search }}"
+                        placeholder="Substring match in message"
+                    >
+                </div>
+            </div>
+
+            <div class="inline-actions">
+                <button class="btn btn-primary" type="submit">Apply Filters</button>
+                <a class="btn btn-secondary" href="/admin/logs">Reset</a>
+            </div>
+        </form>
+    </section>
+
+    <section class="card" aria-labelledby="logs-entries-heading">
+        <div class="card-header">
+            <h2 id="logs-entries-heading" class="card-title">Log Entries</h2>
+        </div>
+
+        {% if records is empty %}
+            <p class="muted-text">No operational log entries match the current filters.</p>
+        {% else %}
+            <div class="table-wrap">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Timestamp (UTC)</th>
+                            <th>Level</th>
+                            <th>Channel</th>
+                            <th>Message &amp; Details</th>
+                            <th>Correlation</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for record in records %}
+                            <tr>
+                                <td><code>{{ record.timestamp }}</code></td>
+                                <td>
+                                    <span class="badge {% if record.level in ['error', 'critical', 'alert', 'emergency'] %}badge-danger{% elseif record.level == 'warning' %}badge-warning{% else %}badge-info{% endif %}">
+                                        {{ record.level|upper }}
+                                    </span>
+                                </td>
+                                <td><code>{{ record.channel }}</code></td>
+                                <td>
+                                    <div>{{ record.message }}</div>
+                                    {% if record.transport or record.operation or record.actor_id %}
+                                        <div class="muted-text">
+                                            {% if record.transport %}transport={{ record.transport }} {% endif %}
+                                            {% if record.operation %}op={{ record.operation }} {% endif %}
+                                            {% if record.actor_id %}actor={{ record.actor_id }}{% endif %}
+                                        </div>
+                                    {% endif %}
+                                    {% if record.has_details %}
+                                        <details>
+                                            <summary>Redacted context &amp; metadata</summary>
+                                            {% if record.context_pretty %}
+                                                <pre><code>{{ record.context_pretty }}</code></pre>
+                                            {% endif %}
+                                            {% if record.extra_pretty %}
+                                                <pre><code>{{ record.extra_pretty }}</code></pre>
+                                            {% endif %}
+                                        </details>
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    {% if record.correlation_id %}
+                                        {% if can_view_audit and record.audit_url %}
+                                            <a href="{{ record.audit_url }}" title="View matching immutable audit trail"><code>{{ record.correlation_id }}</code></a>
+                                        {% else %}
+                                            <code>{{ record.correlation_id }}</code>
+                                        {% endif %}
+                                    {% else %}
+                                        <span class="muted-text">—</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            {% if prev_url or next_url %}
+                <nav class="inline-actions" aria-label="Log pagination">
+                    {% if prev_url %}
+                        <a class="btn btn-secondary btn-sm" href="{{ prev_url }}">Previous</a>
+                    {% endif %}
+                    {% if next_url %}
+                        <a class="btn btn-secondary btn-sm" href="{{ next_url }}">Next</a>
+                    {% endif %}
+                </nav>
+            {% endif %}
+        {% endif %}
+    </section>
+{% endblock %}
