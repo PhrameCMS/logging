@@ -94,7 +94,7 @@ final readonly class LogPruneCommand implements CommandInterface
             operation: LogPruneOperation::NAME,
             input: $payload,
             context: new ExecutionContext(
-                actor: new CliActor('cli', ActorType::System, ['*']),
+                actor: new CliActor('cli', ActorType::Human, [LogPruneOperation::PERMISSION_ADMIN]),
                 correlationId: 'cli-' . bin2hex(random_bytes(8)),
                 dryRun: $dryRun,
             ),

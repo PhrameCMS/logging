@@ -102,7 +102,7 @@ final readonly class LogListCommand implements CommandInterface
             operation: LogListOperation::NAME,
             input: $payload,
             context: new ExecutionContext(
-                actor: new CliActor('cli', ActorType::System, ['*']),
+                actor: new CliActor('cli', ActorType::Human, [LogListOperation::PERMISSION_READ]),
                 correlationId: 'cli-' . bin2hex(random_bytes(8)),
             ),
         ));

@@ -11,10 +11,16 @@ use Monolog\LogRecord;
 use PhrameCms\Cli\CliApplication;
 use PhrameCms\Cli\ExitCode;
 use PhrameCms\Core\Audit\InMemoryAuditLogger;
+use PhrameCms\Core\Contract\ActorInterface;
+use PhrameCms\Core\Contract\PolicyEnforcerInterface;
+use PhrameCms\Core\Kernel;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRegistry;
 use PhrameCms\Core\Schema\JsonSchemaValidator;
+use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Core\Security\AllowAllPolicyEnforcer;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\DatabaseModule;
 use PhrameCms\Database\Driver\InMemoryConnection;
 use PhrameCms\Logging\Bridge\Cli\LogListCommand;
 use PhrameCms\Logging\Bridge\Cli\LogPruneCommand;
@@ -23,6 +29,7 @@ use PhrameCms\Logging\Config\LoggingConfig;
 use PhrameCms\Logging\Config\LogSink;
 use PhrameCms\Logging\Contract\LogReaderInterface;
 use PhrameCms\Logging\Handler\DatabaseLogHandler;
+use PhrameCms\Logging\LoggingModule;
 use PhrameCms\Logging\Model\LogEntry;
 use PhrameCms\Logging\Model\LogQuery;
 use PhrameCms\Logging\Model\LogQueryResult;
@@ -31,6 +38,8 @@ use PhrameCms\Logging\Operation\LogPruneOperation;
 use PhrameCms\Logging\Reader\DatabaseLogReader;
 use PhrameCms\Logging\Reader\NullLogReader;
 use PhrameCms\Logging\Schema\LoggingSchemaInstaller;
+use PhrameCms\User\Security\RbacPolicyEnforcer;
+use PhrameCms\User\UserModule;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 
@@ -238,6 +247,94 @@ final class LogCliCommandsTest extends TestCase
         self::assertFalse($nullDecoded['available']);
         self::assertSame('none', $nullDecoded['source']);
         self::assertSame([], $nullDecoded['records']);
+    }
+
+    public function testLogListAndLogPruneSucceedUnderRealRbacPolicyEnforcerWithLeastPrivilegeScopes(): void
+    {
+        $kernel = new Kernel([
+            new DatabaseModule('memory'),
+            new UserModule(),
+            new LoggingModule(new LoggingConfig(
+                sinks: [LogSink::Db],
+                level: Level::Debug,
+                dbLevel: Level::Warning,
+                registerErrorHandlers: false,
+            )),
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        self::assertInstanceOf(RbacPolicyEnforcer::class, $container->get(PolicyEnforcerInterface::class));
+
+        $connection = $container->getTyped(ConnectionInterface::class, ConnectionInterface::class);
+        (new LoggingSchemaInstaller($connection))->install();
+
+        $now = $container->getTyped(ClockInterface::class, ClockInterface::class)
+            ->now()
+            ->setTimezone(new DateTimeZone('UTC'));
+        $handler = new DatabaseLogHandler($connection, Level::Debug, pruneInterval: 0);
+        $handler->handle(new LogRecord($now->modify('-40 days'), 'routing', Level::Warning, 'rbac-cli-old-warn'));
+        $handler->handle(new LogRecord($now, 'database', Level::Error, 'rbac-cli-recent-err'));
+
+        $app = new CliApplication([
+            $container->getTyped(LogListCommand::class, LogListCommand::class),
+            $container->getTyped(LogPruneCommand::class, LogPruneCommand::class),
+        ]);
+
+        // Both commands succeed when phramecms/user RbacPolicyEnforcer is active
+        [$listCode, $listJson, $listErr] = self::runCli($app, ['bin/phrame', 'log:list', '--limit=5', '--json']);
+        self::assertSame(ExitCode::Ok, $listCode);
+        self::assertSame('', $listErr);
+        /** @var array<string, mixed> $listData */
+        $listData = json_decode($listJson, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame(2, $listData['count']);
+
+        [$pruneCode, $pruneJson, $pruneErr] = self::runCli($app, ['bin/phrame', 'log:prune', '--older-than-days=14', '--dry-run', '--json']);
+        self::assertSame(ExitCode::Ok, $pruneCode);
+        self::assertSame('', $pruneErr);
+        /** @var array<string, mixed> $pruneData */
+        $pruneData = json_decode($pruneJson, true, 512, JSON_THROW_ON_ERROR);
+        self::assertTrue($pruneData['dry_run']);
+        self::assertSame(1, $pruneData['db_rows_pruned']);
+
+        // Verify exact least-privilege actor type & scopes (no wildcard '*')
+        $captured = [];
+        $spyEnforcer = new class ($captured) implements PolicyEnforcerInterface {
+            /** @param array<string, array{id: string, type: ActorType, scopes: list<string>}> $captured */
+            public function __construct(private array &$captured) {}
+
+            public function assertAllowed(ActorInterface $actor, string $operation, array $requiredPermissions, array $context = []): void
+            {
+                $this->captured[$operation] = [
+                    'id' => $actor->id(),
+                    'type' => $actor->type(),
+                    'scopes' => $actor->scopes(),
+                ];
+            }
+        };
+
+        $spyBus = new OperationBus(
+            registry: new OperationRegistry([
+                new LogListOperation(new DatabaseLogReader($connection)),
+                new LogPruneOperation(new LoggingConfig(sinks: [LogSink::Db]), connectionLoader: static fn(): ConnectionInterface => $connection),
+            ]),
+            policyEnforcer: $spyEnforcer,
+            schemaValidator: new JsonSchemaValidator(),
+            auditLogger: new InMemoryAuditLogger(),
+        );
+        $spyApp = new CliApplication([new LogListCommand($spyBus), new LogPruneCommand($spyBus)]);
+
+        self::assertSame(ExitCode::Ok, self::runCli($spyApp, ['bin/phrame', 'log:list', '--json'])[0]);
+        self::assertSame(ExitCode::Ok, self::runCli($spyApp, ['bin/phrame', 'log:prune', '--dry-run', '--json'])[0]);
+
+        self::assertSame(
+            ['id' => 'cli', 'type' => ActorType::Human, 'scopes' => [LogListOperation::PERMISSION_READ]],
+            $captured[LogListOperation::NAME] ?? null,
+        );
+        self::assertSame(
+            ['id' => 'cli', 'type' => ActorType::Human, 'scopes' => [LogPruneOperation::PERMISSION_ADMIN]],
+            $captured[LogPruneOperation::NAME] ?? null,
+        );
     }
 
     /**
