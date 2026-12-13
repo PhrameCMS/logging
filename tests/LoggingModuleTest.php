@@ -1,0 +1,197 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhrameCms\Logging\Tests;
+
+use Monolog\Handler\TestHandler;
+use Monolog\Level;
+use Monolog\Logger;
+use PhrameCms\Config\ConfigManager;
+use PhrameCms\Config\ConfigModule;
+use PhrameCms\Config\Contract\ConfigSchemaProviderInterface;
+use PhrameCms\Config\Storage\InMemoryConfigStorage;
+use PhrameCms\Config\Storage\InMemorySnapshotStore;
+use PhrameCms\Core\Contract\ContainerBuilderInterface;
+use PhrameCms\Core\Contract\LogContextStoreInterface;
+use PhrameCms\Core\Contract\LoggerChannelFactoryInterface;
+use PhrameCms\Core\Contract\ModuleInterface;
+use PhrameCms\Core\Kernel;
+use PhrameCms\Database\Contract\ConnectionInterface;
+use PhrameCms\Database\Contract\SchemaInstallerInterface;
+use PhrameCms\Database\DatabaseModule;
+use PhrameCms\Logging\Config\LoggingConfig;
+use PhrameCms\Logging\Config\LoggingSettingsSchemaProvider;
+use PhrameCms\Logging\Config\LogSink;
+use PhrameCms\Logging\Contract\LogHandlerProviderInterface;
+use PhrameCms\Logging\Error\PhpErrorHandler;
+use PhrameCms\Logging\LoggingModule;
+use PhrameCms\Logging\MonologChannelFactory;
+use PhrameCms\Logging\Schema\LoggingSchemaInstaller;
+use PHPUnit\Framework\TestCase;
+use Psr\Container\ContainerInterface;
+use Psr\Log\LoggerInterface;
+
+final class LoggingModuleTest extends TestCase
+{
+    public function testBootsStandaloneOverridesCoreFactoryAndAutoDiscoversCustomHandlers(): void
+    {
+        $testHandler = new TestHandler(Level::Debug);
+
+        $customModule = new readonly class ($testHandler) implements ModuleInterface {
+            public function __construct(private TestHandler $testHandler) {}
+
+            public function name(): string
+            {
+                return 'test.custom';
+            }
+
+            public function dependencies(): array
+            {
+                return [];
+            }
+
+            public function register(ContainerBuilderInterface $builder): void
+            {
+                $handler = $this->testHandler;
+                $builder->singleton(
+                    'test.log_handler_provider',
+                    static fn(): LogHandlerProviderInterface => new readonly class ($handler) implements LogHandlerProviderInterface {
+                        public function __construct(private TestHandler $handler) {}
+
+                        public function handlersForChannel(string $channel): array
+                        {
+                            return [$this->handler];
+                        }
+                    },
+                    [LogHandlerProviderInterface::SERVICE_TAG],
+                );
+            }
+
+            public function boot(ContainerInterface $container): void {}
+        };
+
+        $kernel = new Kernel([
+            new LoggingModule(new LoggingConfig(
+                sinks: [LogSink::Null],
+                level: Level::Info,
+                registerErrorHandlers: false,
+            )),
+            $customModule,
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+        $factory = $container->get(LoggerChannelFactoryInterface::class);
+        $defaultLogger = $container->get(LoggerInterface::class);
+        $errorHandler = $container->get(PhpErrorHandler::class);
+
+        self::assertInstanceOf(MonologChannelFactory::class, $factory);
+        self::assertInstanceOf(Logger::class, $defaultLogger);
+        self::assertSame('app', $defaultLogger->getName());
+        self::assertInstanceOf(PhpErrorHandler::class, $errorHandler);
+        self::assertFalse($errorHandler->isRegistered());
+
+        $defaultLogger->info('hello from app', ['secret' => 'hidden']);
+
+        $records = $testHandler->getRecords();
+        self::assertCount(1, $records);
+        self::assertSame('app', $records[0]->channel);
+        self::assertSame('[REDACTED]', $records[0]->context['secret']);
+    }
+
+    public function testIntegratesWithOptionalDatabaseAndConfigModulesEndToEnd(): void
+    {
+        $configStorage = new InMemoryConfigStorage();
+        $configStorage->write(LoggingSettingsSchemaProvider::CONFIG_NAME, [
+            'channel_levels' => ['entity' => 'debug'],
+            'db_max_rows' => 500,
+            'db_retention_days' => 7,
+        ]);
+
+        $kernel = new Kernel([
+            new DatabaseModule('memory://'),
+            new ConfigModule(
+                storage: $configStorage,
+                snapshotStore: new InMemorySnapshotStore(),
+            ),
+            new LoggingModule(new LoggingConfig(
+                sinks: [LogSink::Db],
+                level: Level::Info,
+                dbLevel: Level::Warning,
+                dbMaxRows: 1000,
+                registerErrorHandlers: false,
+            )),
+        ]);
+        $kernel->boot();
+
+        $container = $kernel->container();
+
+        // Schema installer & config schema provider are tagged cleanly
+        $installers = $container->taggedAs(SchemaInstallerInterface::SERVICE_TAG, SchemaInstallerInterface::class);
+        $hasLoggingInstaller = false;
+        foreach ($installers as $installer) {
+            if ($installer instanceof LoggingSchemaInstaller) {
+                $installer->install();
+                $hasLoggingInstaller = true;
+            }
+        }
+        self::assertTrue($hasLoggingInstaller);
+
+        $schemaProviders = $container->taggedAs(ConfigSchemaProviderInterface::SERVICE_TAG, ConfigSchemaProviderInterface::class);
+        $hasSettingsSchema = false;
+        foreach ($schemaProviders as $provider) {
+            if ($provider instanceof LoggingSettingsSchemaProvider) {
+                $hasSettingsSchema = true;
+            }
+        }
+        self::assertTrue($hasSettingsSchema);
+
+        // ConfigManager validates logging.settings cleanly against registered schema
+        $configManager = $container->get(ConfigManager::class);
+        self::assertInstanceOf(ConfigManager::class, $configManager);
+        $configManager->validate(LoggingSettingsSchemaProvider::CONFIG_NAME, [
+            'channel_levels' => ['entity' => 'debug'],
+            'db_max_rows' => 500,
+            'db_retention_days' => 7,
+        ]);
+
+        // Ambient context + DB sink write end-to-end
+        $contextStore = $container->get(LogContextStoreInterface::class);
+        self::assertInstanceOf(LogContextStoreInterface::class, $contextStore);
+        $factory = $container->get(LoggerChannelFactoryInterface::class);
+        self::assertInstanceOf(MonologChannelFactory::class, $factory);
+
+        $contextStore->with(['correlation_id' => 'corr-e2e-1', 'transport' => 'cli'], static function () use ($factory): void {
+            $factory->channel('entity')->error('Persistence error', ['password' => 'nope']);
+        });
+
+        $connection = $container->get(ConnectionInterface::class);
+        self::assertInstanceOf(ConnectionInterface::class, $connection);
+        $rows = $connection->query()->table(LoggingSchemaInstaller::TABLE_LOG_ENTRIES)->get();
+
+        self::assertCount(1, $rows);
+        self::assertSame('entity', $rows[0]['channel']);
+        self::assertSame('corr-e2e-1', $rows[0]['correlation_id']);
+        self::assertSame('cli', $rows[0]['transport']);
+        self::assertSame('{"password":"[REDACTED]"}', $rows[0]['context_json']);
+    }
+
+    public function testZeroArgConstructorSupportsAutoDiscoveryAndBootRegistersErrorHandler(): void
+    {
+        $module = new LoggingModule();
+        self::assertSame(LoggingModule::NAME, $module->name());
+        self::assertSame([], $module->dependencies());
+
+        $kernel = new Kernel([$module]);
+        $kernel->boot();
+
+        $handler = $kernel->container()->get(PhpErrorHandler::class);
+        self::assertInstanceOf(PhpErrorHandler::class, $handler);
+        try {
+            self::assertTrue($handler->isRegistered());
+        } finally {
+            $handler->unregister();
+        }
+    }
+}
