@@ -6,13 +6,15 @@
     "require": {
         "php": "^8.5",
         "monolog/monolog": "^3.8",
-        "phramecms/core": "^0.3",
+        "phramecms/core": "^0.3.1",
         "psr/clock": "^1.0",
         "psr/log": "^3.0"
     },
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
         "infection/infection": "^0.35.12",
+        "phramecms/config": "^0.3",
+        "phramecms/database": "^0.3",
         "phpstan/phpstan": "^2.1",
         "phpunit/phpunit": "^13.0",
         "spaze/phpstan-disallowed-calls": "^4.15"
@@ -37,6 +39,11 @@
     "extra": {
         "branch-alias": {
             "dev-main": "0.1.x-dev"
+        },
+        "phramecms": {
+            "modules": [
+                "PhrameCms\\Logging\\LoggingModule"
+            ]
         }
     },
     "config": {
