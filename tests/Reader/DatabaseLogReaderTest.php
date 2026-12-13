@@ -117,6 +117,16 @@ final class DatabaseLogReaderTest extends TestCase
         self::assertSame('slow query 500ms latency', $paged->records[0]->message);
         self::assertSame('slow query 50% threshold', $paged->records[1]->message);
 
+        // Exact scan cap does not mark truncated; exceeding scan cap marks truncated: true
+        $exactCapReader = new DatabaseLogReader($connection, maxScanRows: 5);
+        $exactCap = $exactCapReader->query(new LogQuery(search: '50%'));
+        self::assertFalse($exactCap->truncated);
+        self::assertSame(1, $exactCap->total);
+
+        $underCapReader = new DatabaseLogReader($connection, maxScanRows: 2);
+        $underCap = $underCapReader->query(new LogQuery(search: '50%'));
+        self::assertTrue($underCap->truncated);
+
         // Channels includes observed DB channels + standard channels
         $channels = $reader->channels();
         self::assertContains('acme.jobs', $channels);

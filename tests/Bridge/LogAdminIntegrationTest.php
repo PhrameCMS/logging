@@ -145,6 +145,17 @@ final class LogAdminIntegrationTest extends TestCase
         self::assertSame(200, $clamped->getStatusCode());
         self::assertStringContainsString('plain-db-warn', (string) $clamped->getBody());
 
+        // 2c. ValidationException returns HTTP 422 without the misleading external-streaming banner
+        $invalidChannel = str_repeat('a', 65);
+        $validationResp = $httpKernel->handle(
+            $psr17->createServerRequest('GET', 'http://localhost/admin/logs?channel=' . $invalidChannel)
+                ->withCookieParams([SessionCookie::DEFAULT_NAME => $logSession->plaintextToken]),
+        );
+        self::assertSame(422, $validationResp->getStatusCode());
+        $validationHtml = (string) $validationResp->getBody();
+        self::assertStringContainsString('Log query failed:', $validationHtml);
+        self::assertStringNotContainsString('Operational logs are streaming externally.', $validationHtml);
+
         // 3. User with log.read + audit.read gets clickable /admin/audit cross-link
         $bothSession = $auth->loginWithPassword('uboth', 'test-password-123');
         $bothResp = $httpKernel->handle(
@@ -232,7 +243,7 @@ final class LogAdminIntegrationTest extends TestCase
         $html = (string) $response->getBody();
         self::assertStringContainsString('Operational logs are streaming externally.', $html);
 
-        // Dashboard widget also renders 'External' when source is none
+        // Dashboard widget also renders 'Streaming' when source is none
         $widgets = $container->taggedAs(AdminDashboardWidgetInterface::SERVICE_TAG, AdminDashboardWidgetInterface::class);
         foreach ($widgets as $widget) {
             if ($widget instanceof LoggingDashboardWidget) {
@@ -243,5 +254,23 @@ final class LogAdminIntegrationTest extends TestCase
                 self::assertSame('System Errors (24h)', $kpis[0]['label']);
             }
         }
+    }
+
+    public function testAdminLogsRouteIsNotRegisteredWhenAdminModuleIsNotBooted(): void
+    {
+        $psr17 = new Psr17Factory();
+        $kernel = new Kernel([
+            new RoutingModule(),
+            new LoggingModule(new LoggingConfig(
+                sinks: [LogSink::Stderr],
+                registerErrorHandlers: false,
+            )),
+        ]);
+        $kernel->boot();
+
+        $httpKernel = $kernel->container()->getTyped(HttpKernel::class, HttpKernel::class);
+        $response = $httpKernel->handle($psr17->createServerRequest('GET', 'http://localhost/admin/logs'));
+
+        self::assertSame(404, $response->getStatusCode());
     }
 }

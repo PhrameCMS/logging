@@ -11,10 +11,14 @@ use PhrameCms\Cli\Input\ArgumentDefinition;
 use PhrameCms\Cli\Input\CliInput;
 use PhrameCms\Cli\Input\OptionDefinition;
 use PhrameCms\Cli\Output\CliOutputInterface;
+use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Schema\ValidationError;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
+use PhrameCms\Logging\Formatter\SafeLineFormatter;
 use PhrameCms\Logging\Model\LogQuery;
 use PhrameCms\Logging\Operation\LogListOperation;
 
@@ -65,9 +69,14 @@ final readonly class LogListCommand implements CommandInterface
         $offset = self::parseIntOption($input, 'offset', 0);
 
         if ($limit === null || $offset === null) {
-            $output->error('Options --limit and --offset must be integers.');
+            $message = 'Options --limit and --offset must be integers.';
 
-            return ExitCode::ValidationError;
+            throw ValidationException::fromResult(
+                ValidationResult::invalid([
+                    new ValidationError($limit === null ? '/limit' : '/offset', $message, 'type'),
+                ]),
+                $message,
+            );
         }
 
         $payload = [
@@ -125,11 +134,11 @@ final readonly class LogListCommand implements CommandInterface
             }
 
             $rows[] = [
-                is_string($record['timestamp'] ?? null) ? $record['timestamp'] : '',
-                strtoupper(is_string($record['level'] ?? null) ? $record['level'] : ''),
-                is_string($record['channel'] ?? null) ? $record['channel'] : '',
-                is_string($record['correlation_id'] ?? null) ? $record['correlation_id'] : '-',
-                is_string($record['message'] ?? null) ? $record['message'] : '',
+                SafeLineFormatter::sanitize(is_string($record['timestamp'] ?? null) ? $record['timestamp'] : ''),
+                SafeLineFormatter::sanitize(strtoupper(is_string($record['level'] ?? null) ? $record['level'] : '')),
+                SafeLineFormatter::sanitize(is_string($record['channel'] ?? null) ? $record['channel'] : ''),
+                SafeLineFormatter::sanitize(is_string($record['correlation_id'] ?? null) ? $record['correlation_id'] : '-'),
+                SafeLineFormatter::sanitize(is_string($record['message'] ?? null) ? $record['message'] : ''),
             ];
         }
 

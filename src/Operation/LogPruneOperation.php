@@ -115,11 +115,17 @@ final readonly class LogPruneOperation implements OperationInterface
     private function pruneLogFiles(DateTimeImmutable $cutoffDateTime, bool $dryRun): array
     {
         $logDir = $this->config->logDir;
-        if ($logDir === null || is_link($logDir) || !is_dir($logDir)) {
+        if ($logDir === null) {
             return [];
         }
 
-        $verifiedDir = realpath($logDir);
+        $normalized = rtrim($logDir, '/\\');
+        $dirPath = $normalized !== '' ? $normalized : $logDir;
+        if (is_link($dirPath) || !is_dir($dirPath)) {
+            return [];
+        }
+
+        $verifiedDir = realpath($dirPath);
         if (!is_string($verifiedDir) || !is_dir($verifiedDir)) {
             return [];
         }

@@ -11,19 +11,25 @@ use PhrameCms\Cli\Input\ArgumentDefinition;
 use PhrameCms\Cli\Input\CliInput;
 use PhrameCms\Cli\Input\OptionDefinition;
 use PhrameCms\Cli\Output\CliOutputInterface;
+use PhrameCms\Core\Exception\ValidationException;
+use PhrameCms\Core\Schema\ValidationError;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Logging\Config\LoggingConfig;
 use PhrameCms\Logging\Contract\LogReaderInterface;
+use PhrameCms\Logging\Formatter\SafeLineFormatter;
 use PhrameCms\Logging\Model\LogEntry;
 use PhrameCms\Logging\Model\LogQuery;
 
 final readonly class LogTailCommand implements CommandInterface
 {
     public const int DEFAULT_LINES = 50;
+    public const int DEFAULT_MAX_SEEN = 1_000;
 
     public function __construct(
         private LogReaderInterface $reader,
         private int $pollIntervalMicroseconds = 500_000,
         private ?int $maxFollowPolls = null,
+        private int $maxSeenEntries = self::DEFAULT_MAX_SEEN,
     ) {}
 
     public function name(): string
@@ -65,9 +71,12 @@ final readonly class LogTailCommand implements CommandInterface
         if (is_string($rawLines) && trim($rawLines) !== '') {
             $parsed = filter_var(trim($rawLines), FILTER_VALIDATE_INT);
             if (!is_int($parsed) || $parsed < LogQuery::MIN_LIMIT || $parsed > LogQuery::MAX_LIMIT) {
-                $output->error(sprintf('Option --lines must be an integer between %d and %d.', LogQuery::MIN_LIMIT, LogQuery::MAX_LIMIT));
+                $message = sprintf('Option --lines must be an integer between %d and %d.', LogQuery::MIN_LIMIT, LogQuery::MAX_LIMIT);
 
-                return ExitCode::ValidationError;
+                throw ValidationException::fromResult(
+                    ValidationResult::invalid([new ValidationError('/lines', $message, 'range')]),
+                    $message,
+                );
             }
             $lines = $parsed;
         }
@@ -78,9 +87,10 @@ final readonly class LogTailCommand implements CommandInterface
             try {
                 $minLevel = LoggingConfig::parseLevel($rawMinLevel);
             } catch (InvalidArgumentException $e) {
-                $output->error($e->getMessage());
-
-                return ExitCode::ValidationError;
+                throw ValidationException::fromResult(
+                    ValidationResult::invalid([new ValidationError('/min-level', $e->getMessage(), 'enum')]),
+                    $e->getMessage(),
+                );
             }
         }
 
@@ -120,6 +130,7 @@ final readonly class LogTailCommand implements CommandInterface
             return ExitCode::Ok;
         }
 
+        $maxSeen = max($this->maxSeenEntries, $lines * 4);
         $seen = [];
         foreach ($ordered as $entry) {
             $seen[self::fingerprint($entry)] = true;
@@ -146,6 +157,10 @@ final readonly class LogTailCommand implements CommandInterface
                 $seen[$fp] = true;
                 $output->writeln(self::formatEntry($entry));
             }
+
+            if (count($seen) > $maxSeen) {
+                $seen = array_slice($seen, -$maxSeen, null, true);
+            }
         }
 
         return ExitCode::Ok;
@@ -165,19 +180,29 @@ final readonly class LogTailCommand implements CommandInterface
 
     private static function fingerprint(LogEntry $entry): string
     {
-        return ($entry->id ?? '') . '|' . $entry->timestamp . '|' . $entry->channel . '|' . $entry->level . '|' . $entry->message;
+        return hash(
+            'xxh128',
+            ($entry->id ?? '')
+            . "\0" . $entry->timestamp
+            . "\0" . $entry->channel
+            . "\0" . $entry->level
+            . "\0" . ($entry->correlationId ?? '')
+            . "\0" . $entry->message,
+        );
     }
 
     private static function formatEntry(LogEntry $entry): string
     {
-        $corr = $entry->correlationId !== null ? ' [corr=' . $entry->correlationId . ']' : '';
+        $corr = $entry->correlationId !== null
+            ? ' [corr=' . SafeLineFormatter::sanitize($entry->correlationId) . ']'
+            : '';
 
         return sprintf(
             '[%s] %s.%s: %s%s',
-            $entry->timestamp,
-            $entry->channel,
-            strtoupper($entry->level),
-            $entry->message,
+            SafeLineFormatter::sanitize($entry->timestamp),
+            SafeLineFormatter::sanitize($entry->channel),
+            SafeLineFormatter::sanitize(strtoupper($entry->level)),
+            SafeLineFormatter::sanitize($entry->message),
             $corr,
         );
     }

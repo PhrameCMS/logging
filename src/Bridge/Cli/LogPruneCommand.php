@@ -11,9 +11,12 @@ use PhrameCms\Cli\Input\ArgumentDefinition;
 use PhrameCms\Cli\Input\CliInput;
 use PhrameCms\Cli\Input\OptionDefinition;
 use PhrameCms\Cli\Output\CliOutputInterface;
+use PhrameCms\Core\Exception\ValidationException;
 use PhrameCms\Core\Operation\ExecutionContext;
 use PhrameCms\Core\Operation\OperationBus;
 use PhrameCms\Core\Operation\OperationRequest;
+use PhrameCms\Core\Schema\ValidationError;
+use PhrameCms\Core\Schema\ValidationResult;
 use PhrameCms\Core\Security\ActorType;
 use PhrameCms\Logging\Operation\LogPruneOperation;
 
@@ -61,9 +64,12 @@ final readonly class LogPruneCommand implements CommandInterface
         if (is_string($rawDays) && trim($rawDays) !== '') {
             $parsed = filter_var(trim($rawDays), FILTER_VALIDATE_INT);
             if (!is_int($parsed)) {
-                $output->error('Option --older-than-days must be an integer.');
+                $message = 'Option --older-than-days must be an integer.';
 
-                return ExitCode::ValidationError;
+                throw ValidationException::fromResult(
+                    ValidationResult::invalid([new ValidationError('/older-than-days', $message, 'type')]),
+                    $message,
+                );
             }
             $payload['older_than_days'] = $parsed;
         }
@@ -72,9 +78,12 @@ final readonly class LogPruneCommand implements CommandInterface
         if (is_string($rawMaxRows) && trim($rawMaxRows) !== '') {
             $parsed = filter_var(trim($rawMaxRows), FILTER_VALIDATE_INT);
             if (!is_int($parsed)) {
-                $output->error('Option --max-rows must be an integer.');
+                $message = 'Option --max-rows must be an integer.';
 
-                return ExitCode::ValidationError;
+                throw ValidationException::fromResult(
+                    ValidationResult::invalid([new ValidationError('/max-rows', $message, 'type')]),
+                    $message,
+                );
             }
             $payload['max_rows'] = $parsed;
         }

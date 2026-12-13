@@ -12,7 +12,7 @@
         </div>
     {% endif %}
 
-    {% if not available or source == 'none' %}
+    {% if form_errors is empty and (not available or source == 'none') %}
         <div class="alert alert-info" role="status">
             <strong>Operational logs are streaming externally.</strong>
             No local queryable log store (<code>file</code> or <code>db</code> sink) is active in this environment.

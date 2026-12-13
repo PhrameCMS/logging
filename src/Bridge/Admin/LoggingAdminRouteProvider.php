@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhrameCms\Logging\Bridge\Admin;
 
 use PhrameCms\Admin\AdminModule;
+use PhrameCms\Admin\Contract\AdminResponderInterface;
 use PhrameCms\Admin\Routing\AdminRoute;
 use PhrameCms\Core\Contract\TaggedContainerInterface;
 use PhrameCms\Routing\Contract\RouteProviderInterface;
@@ -23,6 +24,13 @@ final readonly class LoggingAdminRouteProvider implements RouteProviderInterface
 
     public function registerRoutes(RouteCollection $routes): void
     {
+        if (
+            !$this->container->has(AdminResponderInterface::class)
+            || !$this->container->has($this->sessionAuthMiddlewareId)
+        ) {
+            return;
+        }
+
         $routes->add(AdminRoute::get(
             name: self::ROUTE_INDEX,
             path: '/admin/logs',

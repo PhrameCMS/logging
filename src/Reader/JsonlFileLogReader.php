@@ -147,11 +147,14 @@ final readonly class JsonlFileLogReader implements LogReaderInterface
 
     private function resolveVerifiedLogDir(): ?string
     {
-        if (is_link($this->logDir) || !is_dir($this->logDir)) {
+        $normalized = rtrim($this->logDir, '/\\');
+        $path = $normalized !== '' ? $normalized : $this->logDir;
+
+        if (is_link($path) || !is_dir($path)) {
             return null;
         }
 
-        $real = realpath($this->logDir);
+        $real = realpath($path);
 
         return is_string($real) && is_dir($real) ? $real : null;
     }

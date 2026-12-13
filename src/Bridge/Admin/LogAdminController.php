@@ -90,6 +90,7 @@ final readonly class LogAdminController
         $available = false;
         $truncated = false;
         $channels = [];
+        $status = 200;
 
         try {
             $result = $this->operationBus->execute(new OperationRequest(
@@ -112,6 +113,7 @@ final readonly class LogAdminController
                 message: 'You do not have permission to view operational system logs (requires log.read).',
             );
         } catch (ValidationException $e) {
+            $status = 422;
             foreach ($e->validationResult()->errors as $error) {
                 $formErrors[] = $error->message;
             }
@@ -159,6 +161,7 @@ final readonly class LogAdminController
                 ['label' => 'Dashboard', 'href' => '/admin'],
                 ['label' => 'System Logs', 'href' => null],
             ],
+            status: $status,
         );
     }
 

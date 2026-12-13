@@ -153,6 +153,7 @@ final class JsonlFileLogReaderTest extends TestCase
         $symlinkDir = $this->tempDir . '/link-dir';
         symlink($this->tempDir, $symlinkDir);
         self::assertFalse((new JsonlFileLogReader($symlinkDir))->isAvailable());
+        self::assertFalse((new JsonlFileLogReader($symlinkDir . '/'))->isAvailable());
 
         $nullReader = new NullLogReader();
         self::assertFalse($nullReader->isAvailable());
@@ -182,6 +183,35 @@ final class JsonlFileLogReaderTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         new LogQuery(offset: -1);
+    }
+
+    public function testMultiChunkBackwardReadReassemblesLinesAcross64KiBBoundary(): void
+    {
+        $file = $this->tempDir . '/phrame-2026-12-13.jsonl';
+        $padding = str_repeat('x', 900);
+        $lines = [];
+        for ($i = 1; $i <= 90; ++$i) {
+            $lines[] = self::line(
+                sprintf('2026-12-13T10:%02d:00.000000+00:00', intdiv($i, 2)),
+                'info',
+                'app',
+                sprintf('chunk-entry-%03d-%s', $i, $padding),
+            );
+        }
+        $payload = implode("\n", $lines) . "\n";
+        self::assertGreaterThan(JsonlFileLogReader::CHUNK_BYTES, strlen($payload));
+        file_put_contents($file, $payload);
+
+        $reader = new JsonlFileLogReader($this->tempDir);
+        $result = $reader->query(new LogQuery(limit: 100));
+
+        self::assertTrue($result->available);
+        self::assertFalse($result->truncated);
+        self::assertSame(90, $result->total);
+        self::assertCount(90, $result->records);
+        self::assertStringStartsWith('chunk-entry-090-', $result->records[0]->message);
+        self::assertStringStartsWith('chunk-entry-045-', $result->records[45]->message);
+        self::assertStringStartsWith('chunk-entry-001-', $result->records[89]->message);
     }
 
     /**

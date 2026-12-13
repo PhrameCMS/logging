@@ -17,10 +17,11 @@ use Throwable;
 final readonly class DatabaseLogReader implements LogReaderInterface
 {
     private const int SCAN_CHUNK_SIZE = 500;
-    private const int MAX_SCAN_ROWS = 50_000;
+    public const int MAX_SCAN_ROWS = 50_000;
 
     public function __construct(
         private ConnectionInterface $connection,
+        private int $maxScanRows = self::MAX_SCAN_ROWS,
     ) {}
 
     public function isAvailable(): bool
@@ -113,6 +114,11 @@ final readonly class DatabaseLogReader implements LogReaderInterface
             }
 
             foreach ($batch as $row) {
+                if ($scanned >= $this->maxScanRows) {
+                    $truncated = true;
+                    break 2;
+                }
+
                 ++$scanned;
                 $message = is_string($row['message'] ?? null) ? $row['message'] : '';
                 if (stripos($message, $search) !== false) {
@@ -120,11 +126,6 @@ final readonly class DatabaseLogReader implements LogReaderInterface
                         $matched[] = self::hydrateRow($row);
                     }
                     ++$total;
-                }
-
-                if ($scanned >= self::MAX_SCAN_ROWS) {
-                    $truncated = true;
-                    break 2;
                 }
             }
 
