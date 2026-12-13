@@ -13,8 +13,14 @@
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.95",
         "infection/infection": "^0.35.12",
+        "nyholm/psr7": "^1.8",
+        "phramecms/admin": "^0.3",
+        "phramecms/cli": "^0.3",
         "phramecms/config": "^0.3",
         "phramecms/database": "^0.3",
+        "phramecms/mcp": "^0.3",
+        "phramecms/routing": "^0.3",
+        "phramecms/user": "^0.3",
         "phpstan/phpstan": "^2.1",
         "phpunit/phpunit": "^13.0",
         "spaze/phpstan-disallowed-calls": "^4.15"
