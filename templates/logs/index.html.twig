@@ -117,7 +117,7 @@
             <p class="muted-text">No operational log entries match the current filters.</p>
         {% else %}
             <div class="table-wrap">
-                <table class="table">
+                <table class="admin-table">
                     <thead>
                         <tr>
                             <th>Timestamp (UTC)</th>
@@ -130,7 +130,13 @@
                     <tbody>
                         {% for record in records %}
                             <tr>
-                                <td><code>{{ record.timestamp }}</code></td>
+                                <td class="admin-time-cell">
+                                    {% if record.timestamp is not null and record.timestamp != '' %}
+                                        <time datetime="{{ record.timestamp }}" title="{{ record.timestamp }}" class="admin-time">{{ record.timestamp_display|default(record.timestamp) }}</time>
+                                    {% else %}
+                                        <span class="muted-text">—</span>
+                                    {% endif %}
+                                </td>
                                 <td>
                                     <span class="badge {% if record.level in ['error', 'critical', 'alert', 'emergency'] %}badge-danger{% elseif record.level == 'warning' %}badge-warning{% else %}badge-info{% endif %}">
                                         {{ record.level|upper }}
