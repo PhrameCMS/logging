@@ -118,6 +118,12 @@ final class LogAdminIntegrationTest extends TestCase
         self::assertStringContainsString('&lt;script&gt;alert(1)&lt;/script&gt;', $logHtml);
         self::assertStringContainsString('corr-xss-42', $logHtml);
         self::assertStringContainsString('Details', $logHtml);
+        self::assertStringContainsString('<table class="admin-table">', $logHtml);
+        self::assertStringNotContainsString('<table class="table">', $logHtml);
+        self::assertMatchesRegularExpression(
+            '/<time datetime="(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00)" title="\1" class="admin-time">\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC<\/time>/',
+            $logHtml,
+        );
         self::assertStringNotContainsString('/admin/audit?correlation_id=corr-xss-42', $logHtml);
 
         // 2b. Pagination next/prev URLs preserve filters & clamp invalid limit/offset

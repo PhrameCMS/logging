@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PhrameCms\Logging\Bridge\Admin;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use PhrameCms\Admin\Contract\AdminResponderInterface;
 use PhrameCms\Core\Contract\ActorInterface;
 use PhrameCms\Core\Contract\PolicyEnforcerInterface;
@@ -18,6 +20,7 @@ use PhrameCms\User\Http\HttpRequestContext;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use stdClass;
+use Throwable;
 
 final readonly class LogAdminController
 {
@@ -42,6 +45,8 @@ final readonly class LogAdminController
     ];
 
     private const int JSON_PRETTY_FLAGS = JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE;
+
+    private const string ISO_DATE_PREFIX_PATTERN = '/\A\d{4}-\d{2}-\d{2}/';
 
     public function __construct(
         private OperationBus $operationBus,
@@ -202,8 +207,11 @@ final readonly class LogAdminController
                 ? $raw['correlation_id']
                 : null;
 
+            $timestamp = is_string($raw['timestamp'] ?? null) ? trim($raw['timestamp']) : '';
+
             $formatted[] = [
-                'timestamp' => is_string($raw['timestamp'] ?? null) ? $raw['timestamp'] : '',
+                'timestamp' => $timestamp,
+                'timestamp_display' => self::formatDisplayTimestamp($timestamp),
                 'level' => is_string($raw['level'] ?? null) ? strtolower($raw['level']) : 'info',
                 'channel' => is_string($raw['channel'] ?? null) ? $raw['channel'] : 'app',
                 'message' => is_string($raw['message'] ?? null) ? $raw['message'] : '',
@@ -221,6 +229,23 @@ final readonly class LogAdminController
         }
 
         return $formatted;
+    }
+
+    private static function formatDisplayTimestamp(string $timestamp): string
+    {
+        if (preg_match(self::ISO_DATE_PREFIX_PATTERN, $timestamp) !== 1) {
+            return $timestamp;
+        }
+
+        try {
+            $utc = new DateTimeZone('UTC');
+
+            return (new DateTimeImmutable($timestamp, $utc))
+                ->setTimezone($utc)
+                ->format('Y-m-d H:i:s \U\T\C');
+        } catch (Throwable) {
+            return $timestamp;
+        }
     }
 
     private static function encodePrettyIfNonEmpty(mixed $value): ?string
